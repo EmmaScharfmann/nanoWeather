@@ -117,3 +117,20 @@ def test_time_features(config, inputs):
     assert predictions.shape == (BATCH_SIZE, num_steps, config.num_variables, *config.grid_size)
     first_step = model(inputs["states"], static=inputs["static"], time_features=step_features[:, 0]).prediction
     torch.testing.assert_close(predictions[:, 0], first_step)
+
+
+def test_forward_fourier_rope_qk_norm(inputs):
+    config = NanoWeatherConfig(
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        intermediate_size=128,
+        position_embedding_type="fourier",
+        rope_parameters={"rope_type": "default", "min_period": 0.4, "max_period": 4.0},
+        qk_norm=True,
+    )
+    model = NanoWeatherForWeatherForecasting(config)
+    output = model(**inputs)
+    assert output.prediction.shape == inputs["states"].shape
+    assert output.last_hidden_state.shape == (BATCH_SIZE, config.num_patches, config.hidden_size)
+    assert output.loss.dim() == 0

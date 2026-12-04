@@ -13,12 +13,10 @@ either side of the 0/360 meridian attend to each other like any other pair.
 from collections.abc import Callable
 from dataclasses import dataclass
 
-import numpy as np
 import torch
 from torch import nn
 
 from .configuration_nanoweather import NanoWeatherConfig
-from .mesh_utils import grid_latitudes_longitudes, latitude_longitude_to_xyz
 from .modeling_utils import (  # noqa: F401  (latitude_weighted_mse and get_latitude_weights are re-exported)
     NanoWeatherForecastingModel,
     NanoWeatherForecastOutput,
@@ -26,6 +24,7 @@ from .modeling_utils import (  # noqa: F401  (latitude_weighted_mse and get_lati
     get_latitude_weights,
     latitude_weighted_mse,
 )
+from .rope_utils import fourier_features, patch_centers, position_frequencies
 
 
 @dataclass
@@ -76,44 +75,6 @@ ALL_ATTENTION_FUNCTIONS: dict[str, Callable] = {
     "eager": eager_attention_forward,
     "sdpa": sdpa_attention_forward,
 }
-
-
-def patch_centers(config: NanoWeatherConfig) -> torch.Tensor:
-    """
-    Unit vectors (x, y, z) of the patch centers, in the order of the patch tokens (latitude-major, south to north).
-
-    Each center is the mean of the unit vectors of the patch's grid points, projected back on the sphere.
-
-    Returns:
-        `torch.FloatTensor` of shape `(num_patches, 3)`.
-    """
-    latitude, longitude = grid_latitudes_longitudes(config.grid_size)
-    points = latitude_longitude_to_xyz(latitude[:, None], longitude[None, :])  # (latitude, longitude, 3)
-    patch_size = config.patch_size
-    num_rows, num_columns = config.grid_size[0] // patch_size, config.grid_size[1] // patch_size
-    centers = points.reshape(num_rows, patch_size, num_columns, patch_size, 3).mean(axis=(1, 3)).reshape(-1, 3)
-    centers /= np.linalg.norm(centers, axis=-1, keepdims=True)
-    return torch.from_numpy(centers).float()
-
-
-def position_frequencies(min_period: float, max_period: float, num_frequencies: int) -> torch.Tensor:
-    """Angular frequencies 2 pi / period, periods spaced geometrically from the longest to the shortest."""
-    periods = torch.logspace(
-        np.log10(max_period),
-        np.log10(min_period),
-        num_frequencies,
-        dtype=torch.float64,
-    )
-    return (2 * np.pi / periods).float()
-
-
-def fourier_features(positions: torch.Tensor, frequencies: torch.Tensor) -> torch.Tensor:
-    """
-    `positions` of shape `(num_points, 3)` -> `(num_points, 3 + 6 * num_frequencies)`: x, y, z, then sin and cos of
-    each frequency times each coordinate.
-    """
-    angles = (positions[:, :, None] * frequencies).flatten(1)
-    return torch.cat([positions, torch.sin(angles), torch.cos(angles)], dim=-1)
 
 
 class NanoWeatherRotaryEmbedding(nn.Module):

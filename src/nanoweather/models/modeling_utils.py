@@ -99,6 +99,8 @@ class NanoWeatherPreTrainedModel(nn.Module):
         elif isinstance(module, nn.LayerNorm):
             nn.init.ones_(module.weight)
             nn.init.zeros_(module.bias)
+        elif isinstance(module, nn.RMSNorm):
+            nn.init.ones_(module.weight)
         if isinstance(getattr(module, "position_embeddings", None), nn.Parameter):
             nn.init.trunc_normal_(module.position_embeddings, std=self.config.initializer_range)
 

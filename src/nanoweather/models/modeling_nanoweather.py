@@ -24,6 +24,7 @@ from .modeling_utils import (  # noqa: F401  (latitude_weighted_mse and get_lati
     get_latitude_weights,
     latitude_weighted_mse,
 )
+from .rope_utils import fourier_features, patch_centers, position_frequencies
 
 
 @dataclass
@@ -76,8 +77,72 @@ ALL_ATTENTION_FUNCTIONS: dict[str, Callable] = {
 }
 
 
+class NanoWeatherRotaryEmbedding(nn.Module):
+    """
+    Cosines and sines of RoPE on the patch centers' x, y and z: `num_rope_frequencies` angles per axis and patch.
+
+    Computed from the config, in float32, and not saved in checkpoints.
+    """
+
+    def __init__(self, config: NanoWeatherConfig):
+        super().__init__()
+        rope_parameters = config.rope_parameters
+        frequencies = position_frequencies(
+            min_period=rope_parameters["min_period"],
+            max_period=rope_parameters["max_period"],
+            num_frequencies=config.num_rope_frequencies,
+        )
+        angles = (patch_centers(config)[:, :, None] * frequencies).flatten(1)  # (num_patches, 3 * num_frequencies)
+        emb = torch.cat((angles, angles), dim=-1)
+        self.register_buffer("cos", torch.cos(emb), persistent=False)
+        self.register_buffer("sin", torch.sin(emb), persistent=False)
+
+    def forward(self) -> tuple[torch.Tensor, torch.Tensor]:
+        return self.cos, self.sin
+
+
+def rotate_half(states: torch.Tensor) -> torch.Tensor:
+    """Rotates half the hidden dims of the input."""
+    first = states[..., : states.shape[-1] // 2]
+    second = states[..., states.shape[-1] // 2 :]
+    return torch.cat((-second, first), dim=-1)
+
+
+def apply_rotary_pos_emb(
+    query: torch.Tensor, key: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """
+    Rotates the first `cos.shape[-1]` dimensions of each head in `query` and `key`; the others are left as they are.
+
+    Dimension `i` is paired with `i + cos.shape[-1] // 2` and rotated by angle `i`, so the score between two tokens
+    depends on the difference of their angles only, i.e. on the 3D offset between them.
+
+    Args:
+        query, key (`torch.Tensor` of shape `(batch_size, num_heads, num_patches, head_dim)`):
+            Queries and keys.
+        cos, sin (`torch.Tensor` of shape `(num_patches, rotary_dim)`):
+            From `NanoWeatherRotaryEmbedding`.
+    """
+    rotary_dim = cos.shape[-1]
+    query_rot, query_pass = query[..., :rotary_dim], query[..., rotary_dim:]
+    key_rot, key_pass = key[..., :rotary_dim], key[..., rotary_dim:]
+    query_rot = query_rot.float()
+    key_rot = key_rot.float()
+    query_embed = (query_rot * cos + rotate_half(query_rot) * sin).to(query.dtype)
+    key_embed = (key_rot * cos + rotate_half(key_rot) * sin).to(key.dtype)
+    if rotary_dim < query.shape[-1]:
+        query_embed = torch.cat((query_embed, query_pass), dim=-1)
+        key_embed = torch.cat((key_embed, key_pass), dim=-1)
+    return query_embed, key_embed
+
+
 class NanoWeatherEmbeddings(nn.Module):
-    """Embeds the input grid as non-overlapping patches, plus learned position embeddings."""
+    """
+    Embeds the input grid as non-overlapping patches, plus position embeddings.
+
+    With `config.position_embedding_type == "learned"`, a free vector per patch; with `"fourier"`, a linear projection
+    of Fourier features of the patch centers on the unit sphere (computed from the config, not saved in checkpoints).
+    """
 
     def __init__(self, config: NanoWeatherConfig):
         super().__init__()
@@ -85,32 +150,59 @@ class NanoWeatherEmbeddings(nn.Module):
         self.patch_embeddings = nn.Conv2d(
             num_channels, config.hidden_size, kernel_size=config.patch_size, stride=config.patch_size
         )
-        self.position_embeddings = nn.Parameter(torch.zeros(1, config.num_patches, config.hidden_size))
+        self.position_embedding_type = config.position_embedding_type
+        if self.position_embedding_type == "learned":
+            self.position_embeddings = nn.Parameter(torch.zeros(1, config.num_patches, config.hidden_size))
+        else:
+            frequencies = position_frequencies(
+                min_period=config.min_period,
+                max_period=config.max_period,
+                num_frequencies=config.num_fourier_frequencies,
+            )
+            features = fourier_features(patch_centers(config), frequencies)
+            self.register_buffer("fourier_features", features, persistent=False)
+            self.position_projection = nn.Linear(features.shape[-1], config.hidden_size)
 
     def forward(self, pixel_values: torch.Tensor) -> torch.Tensor:
         embeddings = self.patch_embeddings(pixel_values).flatten(2).transpose(1, 2)
-        return embeddings + self.position_embeddings
+        if self.position_embedding_type == "learned":
+            return embeddings + self.position_embeddings
+        return embeddings + self.position_projection(self.fourier_features.to(embeddings.dtype))
 
 
 class NanoWeatherAttention(nn.Module):
     def __init__(self, config: NanoWeatherConfig):
         super().__init__()
         self.config = config
-        self.head_dim = config.hidden_size // config.num_attention_heads
+        self.head_dim = getattr(config, "head_dim", config.hidden_size // config.num_attention_heads)
         self.scaling = self.head_dim**-0.5
         self.dropout = config.attention_probs_dropout_prob
-        self.q_proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.k_proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.v_proj = nn.Linear(config.hidden_size, config.hidden_size)
-        self.o_proj = nn.Linear(config.hidden_size, config.hidden_size)
+        self.q_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim)
+        self.k_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim)
+        self.v_proj = nn.Linear(config.hidden_size, config.num_attention_heads * self.head_dim)
+        self.o_proj = nn.Linear(config.num_attention_heads * self.head_dim, config.hidden_size)
+        self.q_norm = nn.RMSNorm(self.head_dim, eps=config.layer_norm_eps) if config.qk_norm else nn.Identity()
+        self.k_norm = nn.RMSNorm(self.head_dim, eps=config.layer_norm_eps) if config.qk_norm else nn.Identity()
 
-    def forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor | None]:
+    def forward(
+        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        r"""
+        Args:
+            hidden_states (`torch.FloatTensor` of shape `(batch_size, num_patches, hidden_size)`):
+                Input of the layer, normalized.
+            position_embeddings (`tuple[torch.Tensor, torch.Tensor]`, *optional*):
+                Cosines and sines of RoPE, from `NanoWeatherRotaryEmbedding`. No RoPE if not given.
+        """
         input_shape = hidden_states.shape[:-1]
         hidden_shape = (*input_shape, -1, self.head_dim)
 
-        query_states = self.q_proj(hidden_states).view(hidden_shape).transpose(1, 2)
-        key_states = self.k_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        query_states = self.q_norm(self.q_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
+        key_states = self.k_norm(self.k_proj(hidden_states).view(hidden_shape)).transpose(1, 2)
         value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        if position_embeddings is not None:
+            cos, sin = position_embeddings
+            query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin)
 
         attention_interface = ALL_ATTENTION_FUNCTIONS[self.config.attn_implementation]
         attn_output, attn_weights = attention_interface(
@@ -149,8 +241,10 @@ class NanoWeatherLayer(nn.Module):
         self.layernorm_after = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.mlp = NanoWeatherMLP(config)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        attn_output, _ = self.attention(self.layernorm_before(hidden_states))
+    def forward(
+        self, hidden_states: torch.Tensor, position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> torch.Tensor:
+        attn_output, _ = self.attention(self.layernorm_before(hidden_states), position_embeddings)
         hidden_states = hidden_states + self.dropout(attn_output)
         hidden_states = hidden_states + self.mlp(self.layernorm_after(hidden_states))
         return hidden_states
@@ -162,6 +256,7 @@ class NanoWeatherModel(NanoWeatherPreTrainedModel):
     def __init__(self, config: NanoWeatherConfig):
         super().__init__(config)
         self.embeddings = NanoWeatherEmbeddings(config)
+        self.rotary_emb = NanoWeatherRotaryEmbedding(config) if config.rope_parameters is not None else None
         self.layers = nn.ModuleList([NanoWeatherLayer(config) for _ in range(config.num_hidden_layers)])
         self.layernorm = nn.LayerNorm(config.hidden_size, eps=config.layer_norm_eps)
         self.post_init()
@@ -173,8 +268,9 @@ class NanoWeatherModel(NanoWeatherPreTrainedModel):
                 Normalized prognostic variables concatenated with static fields and time features.
         """
         hidden_states = self.embeddings(pixel_values)
+        position_embeddings = self.rotary_emb() if self.rotary_emb is not None else None
         for layer in self.layers:
-            hidden_states = layer(hidden_states)
+            hidden_states = layer(hidden_states, position_embeddings)
         return NanoWeatherModelOutput(last_hidden_state=self.layernorm(hidden_states))
 
 

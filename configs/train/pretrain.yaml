@@ -16,6 +16,10 @@ hidden_size: 256
 num_hidden_layers: 6
 num_attention_heads: 8
 intermediate_size: 1024
+position_embedding_type: fourier  # vit: "learned" (one vector per patch) or "fourier" (of the patch center's x, y, z)
+rope_parameters: {rope_type: default, min_period: 0.4, max_period: 4.0}  # vit: 3D xyz RoPE, or null to disable
+qk_norm: true  # vit: RMS normalization of queries and keys per head
+head_dim: null  # vit: defaults to hidden_size / num_attention_heads
 num_input_steps: 1
 use_time_features: false
 
@@ -32,7 +36,7 @@ rollout_steps: [1]
 num_train_epochs: 20  # per stage
 batch_size: 32
 eval_batch_size: 128
-learning_rate: 5.0e-4
+learning_rate: 3.0e-3
 weight_decay: 0.05
 warmup_steps: 1000
 max_grad_norm: 1.0

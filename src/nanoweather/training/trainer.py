@@ -260,7 +260,14 @@ def build_model(args: Namespace, data_config: dict, train_data: WeatherData, num
         **loss_settings,
     }
     if args.architecture == "vit":
-        config = NanoWeatherConfig(patch_size=args.patch_size, **common)
+        config = NanoWeatherConfig(
+            patch_size=args.patch_size,
+            position_embedding_type=getattr(args, "position_embedding_type", "learned"),
+            rope_parameters=getattr(args, "rope_parameters", None),
+            qk_norm=getattr(args, "qk_norm", False),
+            head_dim=getattr(args, "head_dim", None),
+            **common,
+        )
     elif args.architecture == "mesh":
         config = NanoWeatherMeshConfig(
             mesh_refinement=args.mesh_refinement,
